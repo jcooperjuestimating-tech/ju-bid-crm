@@ -185,7 +185,15 @@ def crawl_domain_contacts(base_url: str, max_chars: int = 3500) -> dict:
 
     headers = {"User-Agent": "Mozilla/5.0 (compatible; JUBidIntelBot/3.0)"}
     root = f"{parsed.scheme}://{parsed.netloc}"
-    paths = [parsed.path or "/", "/contact", "/contact-us", "/about", "/team", "/leadership", "/estimating"]
+    paths = [
+        parsed.path or "/",
+        "/contact",
+        "/contact-us",
+        "/about",
+        "/team",
+        "/leadership",
+        "/estimating",
+    ]
     seen_paths = set()
     emails, phones, snippets = [], [], []
 
@@ -343,10 +351,29 @@ def merge_records(existing_df: pd.DataFrame, new_rows: list[dict]) -> pd.DataFra
         return existing_df
     df_new = pd.DataFrame(new_rows)
     for col in [
-        "record_type", "company_name", "contact_name", "contact_title", "person_role",
-        "phone", "email", "website", "city", "state", "zip_code", "csi_division_code",
-        "project_name", "bid_date", "awarded_contractor", "award_amount", "bidding_status",
-        "source_url", "phone_source", "email_source", "gmb_rating", "gmb_reviews", "business_scale",
+        "record_type",
+        "company_name",
+        "contact_name",
+        "contact_title",
+        "person_role",
+        "phone",
+        "email",
+        "website",
+        "city",
+        "state",
+        "zip_code",
+        "csi_division_code",
+        "project_name",
+        "bid_date",
+        "awarded_contractor",
+        "award_amount",
+        "bidding_status",
+        "source_url",
+        "phone_source",
+        "email_source",
+        "gmb_rating",
+        "gmb_reviews",
+        "business_scale",
     ]:
         if col not in df_new.columns:
             df_new[col] = None
@@ -426,7 +453,9 @@ with st.expander("📋 Direct Paste / Upload Plan Holders, Bid Tabs, or CSV Expo
         if uploaded_file is not None:
             raw = uploaded_file.read().decode("utf-8", errors="ignore")
             for i in range(0, len(raw), 8000):
-                chunks.append({"title": uploaded_file.name, "link": "upload://file", "text": raw[i : i + 8000]})
+                chunks.append(
+                    {"title": uploaded_file.name, "link": "upload://file", "text": raw[i : i + 8000]}
+                )
         if gemini_key and chunks:
             client = genai.Client(api_key=gemini_key)
             date_hint = f"{bid_month} {bid_year}".strip()
@@ -491,7 +520,8 @@ if run_scan:
             query = f'{site_prefix}("{trade}") ({type_terms}) "{loc}" {date_query} -jobs -careers'.strip()
 
             organic = [
-                item for item in serper_search(serper_key, query, page=page, num=10)
+                item
+                for item in serper_search(serper_key, query, page=page, num=10)
                 if not is_job_url(item.get("link", ""))
             ]
             sources = []
@@ -525,7 +555,9 @@ if run_scan:
                         continue
 
                     if auto_gmb_on_scan and not d.get("phone") and gmb_used < max_enrichment_calls:
-                        gmb = lookup_gmb_contact(serper_key, d.get("company_name", ""), d.get("city") or loc, d.get("state"))
+                        gmb = lookup_gmb_contact(
+                            serper_key, d.get("company_name", ""), d.get("city") or loc, d.get("state")
+                        )
                         gmb_used += 1
                         if gmb.get("gmb_phone"):
                             d["phone"] = gmb["gmb_phone"]
@@ -583,7 +615,9 @@ if not st.session_state.leads_df.empty:
                 if used >= max_enrichment_calls:
                     break
                 if not str(row.get("phone") or "").strip():
-                    gmb = lookup_gmb_contact(serper_key, str(row.get("company_name") or ""), row.get("city"), row.get("state"))
+                    gmb = lookup_gmb_contact(
+                        serper_key, str(row.get("company_name") or ""), row.get("city"), row.get("state")
+                    )
                     used += 1
                     if gmb.get("gmb_phone"):
                         df_all.at[idx, "phone"] = gmb["gmb_phone"]
@@ -620,11 +654,11 @@ if not st.session_state.leads_df.empty:
                 if not emails:
                     person = str(row.get("contact_name") or "").strip()
                     person_clause = f'"{person}" ' if person else ""
-q = (
-    f'"{company}" {person_clause}("@gmail.com" OR "@{domain}" OR "email" OR "mailto")'
-    if domain
-    else f'"{company}" ("email" OR "@")'
-)
+                    q = (
+                        f'"{company}" {person_clause}("@gmail.com" OR "@{domain}" OR "email" OR "mailto")'
+                        if domain
+                        else f'"{company}" ("email" OR "@")'
+                    )
                     for item in serper_search(serper_key, q, page=1, num=5):
                         blob = f"{item.get('title', '')} {item.get('snippet', '')}"
                         emails.extend([e.lower() for e in EMAIL_REGEX.findall(blob)])
@@ -654,11 +688,16 @@ q = (
                 dom = extract_domain(r.get("website")) or extract_domain(r.get("source_url"))
                 q = f'"{comp}" (owner OR president OR CEO OR estimator OR "project manager" OR "bid manager")'
                 results = serper_search(serper_key, q, page=1, num=5)
-                sources = [{"title": x.get("title", ""), "link": x.get("link", ""), "text": x.get("snippet", "")} for x in results]
+                sources = [
+                    {"title": x.get("title", ""), "link": x.get("link", ""), "text": x.get("snippet", "")}
+                    for x in results
+                ]
                 if dom and not any(d in dom for d in PLATFORM_DOMAINS.values()):
                     crawled = crawl_domain_contacts(f"https://{dom}")
                     if crawled["text"]:
-                        sources.append({"title": f"{comp} team/contact", "link": f"https://{dom}", "text": crawled["text"]})
+                        sources.append(
+                            {"title": f"{comp} team/contact", "link": f"https://{dom}", "text": crawled["text"]}
+                        )
                 if not sources:
                     continue
                 people = extract_people_from_sources(client, model_name, comp, dom, r.get("project_name"), sources)
