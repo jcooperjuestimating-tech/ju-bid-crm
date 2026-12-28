@@ -38,6 +38,12 @@ CSI_DIVISIONS = {
     "33": "Utilities",
 }
 
+CSI_CONTRACTOR_TERMS = {
+    "09-PAINT": "commercial painting contractor OR industrial painters",
+    "26": "electrical contractor OR electrical subcontractors",
+    "27": "low voltage contractor OR telecommunications cabling contractor",
+}
+
 PLATFORM_DOMAINS = {
     "SAM.gov": "sam.gov",
     "BidNet": "bidnetdirect.com",
@@ -73,13 +79,17 @@ MONTH_OPTIONS = [
 
 YEAR_OPTIONS = ["Any", "2025", "2026", "2027"]
 
-BLOCKED_JOB_DOMAINS = (
+BLOCKED_DOMAINS = (
     "linkedin.com/jobs",
     "indeed.com",
     "applicantpro.com",
     "ziprecruiter.com",
     "glassdoor.com",
     "monster.com",
+    "highergov.com",
+    "awardmatcher.com",
+    "fundz.net",
+    "rocketreach.co",
 )
 
 EMAIL_REGEX = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
@@ -88,6 +98,7 @@ PHONE_REGEX = re.compile(r"(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}")
 
 class BidRecord(BaseModel):
     record_type: str = "plan_holder"
+    entity_type: str = "contractor"
     company_name: str
     contact_name: str | None = None
     contact_title: str | None = None
@@ -115,16 +126,31 @@ class PeopleBatch(BaseModel):
     people: list[BidRecord]
 
 
-def normalize_phone(phone: str | None) -> str | None:
-    if not phone:
+def is_empty(val) -> bool:
+    if val is None:
+        return True
+    if isinstance(val, float) and pd.isna(val):
+        return True
+    s = str(val).strip().lower()
+    return s in ("", "none", "nan", "null")
+
+
+def clean_str(val) -> str | None:
+    if is_empty(val):
         return None
-    digits = re.sub(r"\D", "", phone)
+    return str(val).strip()
+
+
+def normalize_phone(phone) -> str | None:
+    raw = clean_str(phone)
+    if not raw:
+        return None
+    digits = re.sub(r"\D", "", raw)
     if len(digits) == 11 and digits.startswith("1"):
         digits = digits[1:]
     if len(digits) == 10:
         return f"{digits[:3]}-{digits[3:6]}-{digits[6:]}"
-    cleaned = phone.strip()
-    return cleaned or None
+    return raw
 
 
 def classify_scale(reviews: int | None) -> str:
@@ -137,21 +163,48 @@ def classify_scale(reviews: int | None) -> str:
     return "Large"
 
 
-def is_job_url(url: str) -> bool:
-    low = (url or "").lower()
-    return any(bad in low for bad in BLOCKED_JOB_DOMAINS)
+def is_blocked_url(url) -> bool:
+    raw = clean_str(url)
+    if not raw:
+        return False
+    low = raw.lower()
+    return any(bad in low for bad in BLOCKED_DOMAINS)
 
 
-def extract_domain(url_or_email: str | None) -> str:
-    if not url_or_email:
+def extract_domain(url_or_email) -> str:
+    raw = clean_str(url_or_email)
+    if not raw:
         return ""
-    val = url_or_email.strip()
-    if "@" in val and "://" not in val:
-        return val.split("@", 1)[1].lower()
-    if not val.startswith(("http://", "https://")):
-        val = "https://" + val
-    host = (urlparse(val).netloc or "").lower()
+    if "@" in raw and "://" not in raw and "/" not in raw:
+        return raw.split("@", 1)[1].lower()
+    val = raw if raw.startswith(("http://", "https://")) else "https://" + raw
+    try:
+        host = (urlparse(val).netloc or "").lower()
+    except Exception:
+        return ""
     return host[4:] if host.startswith("www.") else host
+
+
+def looks_like_non_bidder(row: dict) -> bool:
+    entity = (clean_str(row.get("entity_type")) or "").lower()
+    if entity in ("agency", "government", "supplier_manufacturer", "aggregator_portal", "job_board"):
+        return True
+    company = (clean_str(row.get("company_name")) or "").lower()
+    url = (clean_str(row.get("source_url")) or "").lower()
+    if any(d in url for d in BLOCKED_DOMAINS):
+        return True
+    bad_company_tokens = (
+        "department of ",
+        "city of ",
+        "county of ",
+        "school district",
+        "military department",
+        "authority",
+        "instruments corp",
+        "supply house",
+        "hardware store",
+    )
+    return any(tok in company for tok in bad_company_tokens)
 
 
 def serper_search(serper_key: str, query: str, page: int = 1, num: int = 10) -> list[dict]:
@@ -173,17 +226,17 @@ def serper_search(serper_key: str, query: str, page: int = 1, num: int = 10) -> 
         return []
 
 
-def crawl_domain_contacts(base_url: str, max_chars: int = 3500) -> dict:
+def crawl_domain_contacts(base_url, max_chars: int = 3500) -> dict:
     result = {"emails": [], "phones": [], "text": ""}
-    if not base_url or is_job_url(base_url):
+    raw = clean_str(base_url)
+    if not raw or is_blocked_url(raw):
         return result
-    if not base_url.startswith(("http://", "https://")):
-        base_url = "https://" + base_url
-    parsed = urlparse(base_url)
+    url = raw if raw.startswith(("http://", "https://")) else "https://" + raw
+    parsed = urlparse(url)
     if not parsed.netloc:
         return result
 
-    headers = {"User-Agent": "Mozilla/5.0 (compatible; JUBidIntelBot/3.0)"}
+    headers = {"User-Agent": "Mozilla/5.0 (compatible; JUBidIntelBot/3.1)"}
     root = f"{parsed.scheme}://{parsed.netloc}"
     paths = [
         parsed.path or "/",
@@ -201,7 +254,7 @@ def crawl_domain_contacts(base_url: str, max_chars: int = 3500) -> dict:
         if path in seen_paths:
             continue
         seen_paths.add(path)
-        target = base_url if path == (parsed.path or "/") else root + path
+        target = url if path == (parsed.path or "/") else root + path
         try:
             r = requests.get(target, headers=headers, timeout=7)
             if r.status_code != 200:
@@ -228,11 +281,12 @@ def crawl_domain_contacts(base_url: str, max_chars: int = 3500) -> dict:
     return result
 
 
-def lookup_gmb_contact(serper_key: str, company: str, city: str | None, state: str | None) -> dict:
-    if not serper_key or not company:
+def lookup_gmb_contact(serper_key: str, company, city, state) -> dict:
+    comp = clean_str(company)
+    if not serper_key or not comp:
         return {}
-    loc_str = ", ".join([x for x in (city, state) if x])
-    query = f"{company} {loc_str}".strip()
+    loc_str = ", ".join([x for x in (clean_str(city), clean_str(state)) if x])
+    query = f"{comp} {loc_str}".strip()
     headers = {"X-API-KEY": serper_key, "Content-Type": "application/json"}
 
     for endpoint in ("https://google.serper.dev/maps", "https://google.serper.dev/places"):
@@ -254,8 +308,8 @@ def lookup_gmb_contact(serper_key: str, company: str, city: str | None, state: s
             )
             return {
                 "gmb_phone": phone,
-                "gmb_website": top.get("website"),
-                "gmb_address": top.get("address"),
+                "gmb_website": clean_str(top.get("website")),
+                "gmb_address": clean_str(top.get("address")),
                 "gmb_rating": top.get("rating"),
                 "gmb_reviews": reviews,
                 "business_scale": classify_scale(reviews),
@@ -307,17 +361,25 @@ def extract_batch_with_retry(
     sources: list[dict],
     record_types: list[str],
     date_hint: str,
+    csi_hint: str,
+    strict_bidders: bool,
 ) -> list[BidRecord]:
     payload = "\n\n---\n\n".join(
         f"URL: {s.get('link', '')}\nTitle: {s.get('title', '')}\nContent: {s.get('text', '')}"
         for s in sources
     )
     types_str = ", ".join(record_types) if record_types else "plan_holder, awarded, bid_tab"
+    bidder_rule = (
+        "ONLY return real construction contractors, subcontractors, plan holders, bidders, or awarded firms "
+        f"relevant to CSI {csi_hint}. Label entity_type accurately (contractor, subcontractor, plan_holder, "
+        "awarded_bidder, agency, supplier_manufacturer, aggregator_portal, job_board)."
+        if strict_bidders
+        else f"Extract construction bid records relevant to CSI {csi_hint}."
+    )
     prompt = (
-        f"Extract construction bid intelligence for JU Estimating. Focus on record types: {types_str}. "
-        f"Preferred bid window: {date_hint}. "
-        "Return separate BidRecord rows for each company, subcontractor, plan holder, estimator/PM, or awarded firm. "
-        "Ignore job postings unless a real project/bidder record exists.\n\n"
+        f"You are a construction bid-intelligence extractor for JU Estimating. "
+        f"Record types: {types_str}. Bid window: {date_hint}. {bidder_rule} "
+        "Emit separate BidRecord rows for distinct bidders, plan holders, awardees, or decision-makers.\n\n"
         f"{payload}"
     )
     batch = call_gemini_with_retry(client, model_name, prompt, ExtractionBatch)
@@ -337,9 +399,9 @@ def extract_people_from_sources(
         for s in sources
     )
     prompt = (
-        f"Find decision-makers and bid contacts for company '{company}' (domain: '{domain}', project: '{project or ''}'). "
+        f"Find decision-makers and bid contacts for contractor '{company}' (domain: '{domain}', project: '{project or ''}'). "
         "Prioritize Owner, President, CEO, Chief Estimator, Preconstruction Manager, Project Manager, Bid Manager, "
-        "and Plan Holder contacts. Include direct email and phone if present in the text.\n\n"
+        "and Plan Holder contacts. Include direct email and phone if present.\n\n"
         f"{payload}"
     )
     batch = call_gemini_with_retry(client, model_name, prompt, PeopleBatch)
@@ -350,8 +412,9 @@ def merge_records(existing_df: pd.DataFrame, new_rows: list[dict]) -> pd.DataFra
     if not new_rows:
         return existing_df
     df_new = pd.DataFrame(new_rows)
-    for col in [
+    cols = [
         "record_type",
+        "entity_type",
         "company_name",
         "contact_name",
         "contact_title",
@@ -374,7 +437,8 @@ def merge_records(existing_df: pd.DataFrame, new_rows: list[dict]) -> pd.DataFra
         "gmb_rating",
         "gmb_reviews",
         "business_scale",
-    ]:
+    ]
+    for col in cols:
         if col not in df_new.columns:
             df_new[col] = None
     combined = pd.concat([existing_df, df_new], ignore_index=True) if not existing_df.empty else df_new
@@ -387,7 +451,7 @@ def merge_records(existing_df: pd.DataFrame, new_rows: list[dict]) -> pd.DataFra
 
 
 # --- Sidebar Controls ---
-st.sidebar.header("1. Platforms & Record Types")
+st.sidebar.header("1. Platforms & Bidder Focus")
 search_mode = st.sidebar.radio(
     "Search Mode",
     options=["All Public Web", "Specific Platforms", "Custom Domains Only"],
@@ -396,7 +460,7 @@ search_mode = st.sidebar.radio(
 selected_platforms = st.sidebar.multiselect(
     "Bidding Platforms",
     options=list(PLATFORM_DOMAINS.keys()),
-    default=["SAM.gov", "BidNet", "PlanetBids", "CIVCAST", "PlanHub", "Procore Network"],
+    default=["BidNet", "PlanetBids", "CIVCAST", "PlanHub", "Procore Network"],
 )
 custom_domains_raw = st.sidebar.text_input(
     "Custom site: domains (comma-separated)",
@@ -405,7 +469,11 @@ custom_domains_raw = st.sidebar.text_input(
 record_types = st.sidebar.multiselect(
     "Record Types",
     options=["plan_holder", "awarded", "bid_tab", "subcontractor_roster", "rfp_notice"],
-    default=["plan_holder", "awarded", "bid_tab"],
+    default=["plan_holder", "awarded", "bid_tab", "subcontractor_roster"],
+)
+strict_bidders_only = st.sidebar.checkbox(
+    "Strict Real Bidders Only (hide agencies, stores & aggregators)",
+    value=True,
 )
 
 st.sidebar.header("2. CSI, Territory & Bid Dates")
@@ -459,7 +527,10 @@ with st.expander("📋 Direct Paste / Upload Plan Holders, Bid Tabs, or CSV Expo
         if gemini_key and chunks:
             client = genai.Client(api_key=gemini_key)
             date_hint = f"{bid_month} {bid_year}".strip()
-            extracted = extract_batch_with_retry(client, model_name, chunks, record_types, date_hint)
+            csi_hint = ", ".join(f"{c} ({CSI_DIVISIONS.get(c, c)})" for c in selected_csi) or "All CSI"
+            extracted = extract_batch_with_retry(
+                client, model_name, chunks, record_types, date_hint, csi_hint, strict_bidders_only
+            )
             new_rows = [r.model_dump() for r in extracted]
             st.session_state.leads_df = merge_records(st.session_state.leads_df, new_rows)
             st.success(f"Added {len(new_rows)} records.")
@@ -476,7 +547,7 @@ if run_scan:
         states = [s.strip().upper() for s in states_input.split(",") if s.strip()]
         zips = [z.strip() for z in zips_input.split(",") if z.strip()]
         locations = cities or states or ["US"]
-        trades = [CSI_DIVISIONS.get(c, c) for c in selected_csi] or ["construction"]
+        csi_codes = selected_csi or ["26"]
 
         domains = []
         if search_mode == "Specific Platforms":
@@ -503,26 +574,30 @@ if run_scan:
         status = st.empty()
 
         combos = [
-            (loc, trade, dom, page)
+            (loc, csi, dom, page)
             for loc in locations
-            for trade in trades
+            for csi in csi_codes
             for dom in site_clauses
             for page in range(1, pages_per_query + 1)
         ]
         total = max(len(combos), 1)
         gmb_used = 0
 
-        for idx, (loc, trade, dom, page) in enumerate(combos, start=1):
+        for idx, (loc, csi, dom, page) in enumerate(combos, start=1):
             if target_records > 0 and len(rows) >= target_records:
                 break
-            status.info(f"Scanning {loc} • {trade} • {dom or 'Web'} (p.{page}) — {len(rows)} records")
+            csi_label = CSI_DIVISIONS.get(csi, csi)
+            trade_query = CSI_CONTRACTOR_TERMS.get(csi, f'"{csi_label} contractor"')
+            status.info(f"Scanning {loc} • Div {csi} ({csi_label}) • {dom or 'Web'} (p.{page}) — {len(rows)} records")
+
             site_prefix = f"site:{dom} " if dom else ""
-            query = f'{site_prefix}("{trade}") ({type_terms}) "{loc}" {date_query} -jobs -careers'.strip()
+            neg_terms = "-jobs -careers -highergov -awardmatcher -fundz -rocketreach"
+            query = f"{site_prefix}({trade_query}) ({type_terms}) \"{loc}\" {date_query} {neg_terms}".strip()
 
             organic = [
                 item
                 for item in serper_search(serper_key, query, page=page, num=10)
-                if not is_job_url(item.get("link", ""))
+                if not is_blocked_url(item.get("link"))
             ]
             sources = []
             for item in organic:
@@ -543,26 +618,38 @@ if run_scan:
 
             for i in range(0, len(sources), batch_size):
                 batch = sources[i : i + batch_size]
-                extracted = extract_batch_with_retry(client, model_name, batch, record_types, date_hint)
+                extracted = extract_batch_with_retry(
+                    client,
+                    model_name,
+                    batch,
+                    record_types,
+                    date_hint,
+                    f"{csi} - {csi_label}",
+                    strict_bidders_only,
+                )
                 for rec in extracted:
                     d = rec.model_dump()
+                    if not clean_str(d.get("csi_division_code")):
+                        d["csi_division_code"] = csi
                     d["phone"] = normalize_phone(d.get("phone"))
                     d["phone_source"] = "page/snippet" if d.get("phone") else None
                     d["email_source"] = "page/snippet" if d.get("email") else None
-                    if not d.get("source_url") and batch:
+                    if not clean_str(d.get("source_url")) and batch:
                         d["source_url"] = batch[0]["link"]
-                    if zips and (d.get("zip_code") or "").strip() not in zips:
+                    if strict_bidders_only and looks_like_non_bidder(d):
+                        continue
+                    if zips and (clean_str(d.get("zip_code")) or "") not in zips:
                         continue
 
                     if auto_gmb_on_scan and not d.get("phone") and gmb_used < max_enrichment_calls:
                         gmb = lookup_gmb_contact(
-                            serper_key, d.get("company_name", ""), d.get("city") or loc, d.get("state")
+                            serper_key, d.get("company_name"), d.get("city") or loc, d.get("state")
                         )
                         gmb_used += 1
                         if gmb.get("gmb_phone"):
                             d["phone"] = gmb["gmb_phone"]
                             d["phone_source"] = "gmb"
-                        if not d.get("website") and gmb.get("gmb_website"):
+                        if not clean_str(d.get("website")) and gmb.get("gmb_website"):
                             d["website"] = gmb["gmb_website"]
                         d["gmb_rating"] = gmb.get("gmb_rating")
                         d["gmb_reviews"] = gmb.get("gmb_reviews")
@@ -586,14 +673,17 @@ if not st.session_state.leads_df.empty:
     only_missing_email = f2.checkbox("Missing Email Only")
     scale_filter = f3.selectbox("Scale", ["All", "Small", "Normal", "Large", "Unknown"])
     date_filter = f4.text_input("Bid Date Filter", placeholder="e.g. 2026 or Dec")
-    kw_filter = f5.text_input("Keyword / Role", placeholder="owner, estimator, 26")
+    kw_filter = f5.text_input("Keyword / CSI / Role", placeholder="owner, estimator, 26")
 
     view_df = st.session_state.leads_df.copy()
+    if strict_bidders_only and "entity_type" in view_df.columns:
+        bad_entities = {"agency", "government", "supplier_manufacturer", "aggregator_portal", "job_board"}
+        view_df = view_df[~view_df["entity_type"].fillna("").str.lower().isin(bad_entities)]
     if only_missing_phone:
-        view_df = view_df[view_df["phone"].isna() | (view_df["phone"].astype(str).str.strip() == "")]
+        view_df = view_df[view_df["phone"].apply(is_empty)]
     if only_missing_email:
-        view_df = view_df[view_df["email"].isna() | (view_df["email"].astype(str).str.strip() == "")]
-    if scale_filter != "All":
+        view_df = view_df[view_df["email"].apply(is_empty)]
+    if scale_filter != "All" and "business_scale" in view_df.columns:
         view_df = view_df[view_df["business_scale"] == scale_filter]
     if date_filter.strip():
         view_df = view_df[view_df["bid_date"].fillna("").str.contains(date_filter.strip(), case=False, na=False)]
@@ -614,15 +704,13 @@ if not st.session_state.leads_df.empty:
             for idx, row in df_all.iterrows():
                 if used >= max_enrichment_calls:
                     break
-                if not str(row.get("phone") or "").strip():
-                    gmb = lookup_gmb_contact(
-                        serper_key, str(row.get("company_name") or ""), row.get("city"), row.get("state")
-                    )
+                if is_empty(row.get("phone")):
+                    gmb = lookup_gmb_contact(serper_key, row.get("company_name"), row.get("city"), row.get("state"))
                     used += 1
                     if gmb.get("gmb_phone"):
                         df_all.at[idx, "phone"] = gmb["gmb_phone"]
                         df_all.at[idx, "phone_source"] = "gmb"
-                    if not str(row.get("website") or "").strip() and gmb.get("gmb_website"):
+                    if is_empty(row.get("website")) and gmb.get("gmb_website"):
                         df_all.at[idx, "website"] = gmb["gmb_website"]
                     df_all.at[idx, "gmb_rating"] = gmb.get("gmb_rating")
                     df_all.at[idx, "gmb_reviews"] = gmb.get("gmb_reviews")
@@ -640,19 +728,19 @@ if not st.session_state.leads_df.empty:
             for idx, row in df_all.iterrows():
                 if used >= max_enrichment_calls:
                     break
-                if str(row.get("email") or "").strip():
+                if not is_empty(row.get("email")):
                     continue
-                company = str(row.get("company_name") or "").strip()
+                company = clean_str(row.get("company_name"))
                 if not company:
                     continue
                 used += 1
                 domain = extract_domain(row.get("website")) or extract_domain(row.get("source_url"))
                 emails = []
-                if domain and not any(d in domain for d in PLATFORM_DOMAINS.values()):
+                if domain and not any(d in domain for d in PLATFORM_DOMAINS.values()) and not is_blocked_url(domain):
                     crawled = crawl_domain_contacts(f"https://{domain}")
                     emails.extend(crawled["emails"])
                 if not emails:
-                    person = str(row.get("contact_name") or "").strip()
+                    person = clean_str(row.get("contact_name")) or ""
                     person_clause = f'"{person}" ' if person else ""
                     q = (
                         f'"{company}" {person_clause}("@gmail.com" OR "@{domain}" OR "email" OR "mailto")'
@@ -676,7 +764,7 @@ if not st.session_state.leads_df.empty:
             gemini_key = st.secrets.get("GEMINI_API_KEY", "")
             df_all = st.session_state.leads_df.copy()
             companies = (
-                df_all[["company_name", "city", "state", "website", "source_url", "project_name", "csi_division_code"]]
+                df_all[["company_name", "entity_type", "city", "state", "website", "source_url", "project_name", "csi_division_code"]]
                 .dropna(subset=["company_name"])
                 .drop_duplicates(subset=["company_name"])
                 .head(min(max_enrichment_calls, 25))
@@ -684,15 +772,20 @@ if not st.session_state.leads_df.empty:
             client = genai.Client(api_key=gemini_key)
             added_people = []
             for _, r in companies.iterrows():
-                comp = str(r["company_name"]).strip()
+                if strict_bidders_only and looks_like_non_bidder(r.to_dict()):
+                    continue
+                comp = clean_str(r["company_name"])
+                if not comp:
+                    continue
                 dom = extract_domain(r.get("website")) or extract_domain(r.get("source_url"))
                 q = f'"{comp}" (owner OR president OR CEO OR estimator OR "project manager" OR "bid manager")'
                 results = serper_search(serper_key, q, page=1, num=5)
                 sources = [
                     {"title": x.get("title", ""), "link": x.get("link", ""), "text": x.get("snippet", "")}
                     for x in results
+                    if not is_blocked_url(x.get("link"))
                 ]
-                if dom and not any(d in dom for d in PLATFORM_DOMAINS.values()):
+                if dom and not any(d in dom for d in PLATFORM_DOMAINS.values()) and not is_blocked_url(dom):
                     crawled = crawl_domain_contacts(f"https://{dom}")
                     if crawled["text"]:
                         sources.append(
@@ -700,15 +793,16 @@ if not st.session_state.leads_df.empty:
                         )
                 if not sources:
                     continue
-                people = extract_people_from_sources(client, model_name, comp, dom, r.get("project_name"), sources)
+                people = extract_people_from_sources(client, model_name, comp, dom, clean_str(r.get("project_name")), sources)
                 for p in people:
                     pd_row = p.model_dump()
-                    pd_row["company_name"] = pd_row.get("company_name") or comp
-                    pd_row["city"] = pd_row.get("city") or r.get("city")
-                    pd_row["state"] = pd_row.get("state") or r.get("state")
-                    pd_row["csi_division_code"] = pd_row.get("csi_division_code") or r.get("csi_division_code")
-                    pd_row["project_name"] = pd_row.get("project_name") or r.get("project_name")
-                    pd_row["record_type"] = pd_row.get("record_type") or "decision_maker"
+                    pd_row["company_name"] = clean_str(pd_row.get("company_name")) or comp
+                    pd_row["entity_type"] = clean_str(pd_row.get("entity_type")) or "contractor"
+                    pd_row["city"] = clean_str(pd_row.get("city")) or clean_str(r.get("city"))
+                    pd_row["state"] = clean_str(pd_row.get("state")) or clean_str(r.get("state"))
+                    pd_row["csi_division_code"] = clean_str(pd_row.get("csi_division_code")) or clean_str(r.get("csi_division_code"))
+                    pd_row["project_name"] = clean_str(pd_row.get("project_name")) or clean_str(r.get("project_name"))
+                    pd_row["record_type"] = clean_str(pd_row.get("record_type")) or "decision_maker"
                     pd_row["phone"] = normalize_phone(pd_row.get("phone"))
                     pd_row["phone_source"] = "people_finder" if pd_row.get("phone") else None
                     pd_row["email_source"] = "people_finder" if pd_row.get("email") else None
