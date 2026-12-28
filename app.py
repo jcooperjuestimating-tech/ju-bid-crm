@@ -139,26 +139,32 @@ cities_input = st.sidebar.text_input("Cities (comma-separated)", "Houston, Atlan
 zips_input = st.sidebar.text_input("ZIP Codes (optional, comma-separated)", "")
 
 st.sidebar.header("Scale & Extraction")
-target_leads = st.sidebar.number_input("Target Leads (0 = no cap)", min_value=0, max_value=5000, value=100, step=25)
+target_leads = st.sidebar.number_input(
+    "Target Leads (0 = no cap)",
+    min_value=0,
+    max_value=5000,
+    value=100,
+    step=25,
+)
 pages_per_query = st.sidebar.slider("Pages per Query", min_value=1, max_value=5, value=2)
 batch_size = st.sidebar.slider("Snippets per Gemini Batch", min_value=2, max_value=10, value=6)
 fetch_full_pages = st.sidebar.checkbox("Fetch full page text (slower, richer)", value=False)
 model_name = st.sidebar.selectbox(
-model_name = st.sidebar.selectbox(
     "Gemini Model",
     options=[
         "gemini-3.5-flash-lite",
-        "gemini-3.6-flash",
         "gemini-3.8-flash",
+        "gemini-helium",
     ],
     index=0,
 )
+
 run_scan = st.sidebar.button("🚀 Run Live Bid Scan", type="primary", use_container_width=True)
 
 if "leads_df" not in st.session_state:
     st.session_state.leads_df = pd.DataFrame()
 
-# Optional direct paste/upload tab so you can extract unlimited leads without Serper
+# Optional direct paste/upload expander so you can extract leads without Serper credits
 with st.expander("📋 Direct Paste / Upload Bid Text (Unlimited, No Serper Credits)"):
     pasted_bids = st.text_area("Paste plan holders, bid tabs, or emails", height=120)
     uploaded_txt = st.file_uploader("Or upload .txt / .csv raw records", type=["txt", "csv"])
@@ -166,18 +172,31 @@ with st.expander("📋 Direct Paste / Upload Bid Text (Unlimited, No Serper Cred
         gemini_key = st.secrets.get("GEMINI_API_KEY", "")
         raw_chunks = []
         if pasted_bids.strip():
-            raw_chunks.append({"title": "Pasted Bids", "link": "manual://paste", "text": pasted_bids[:12000]})
+            raw_chunks.append(
+                {"title": "Pasted Bids", "link": "manual://paste", "text": pasted_bids[:12000]}
+            )
         if uploaded_txt is not None:
             content = uploaded_txt.read().decode("utf-8", errors="ignore")
             for i in range(0, len(content), 8000):
-                raw_chunks.append({"title": uploaded_txt.name, "link": "upload://file", "text": content[i : i + 8000]})
+                raw_chunks.append(
+                    {
+                        "title": uploaded_txt.name,
+                        "link": "upload://file",
+                        "text": content[i : i + 8000],
+                    }
+                )
         if gemini_key and raw_chunks:
             client = genai.Client(api_key=gemini_key)
             leads = extract_batch_with_retry(client, model_name, raw_chunks)
             new_rows = [l.model_dump() for l in leads]
             if new_rows:
-                combined = pd.concat([st.session_state.leads_df, pd.DataFrame(new_rows)], ignore_index=True)
-                st.session_state.leads_df = combined.drop_duplicates(subset=["company_name", "email"])
+                combined = pd.concat(
+                    [st.session_state.leads_df, pd.DataFrame(new_rows)],
+                    ignore_index=True,
+                )
+                st.session_state.leads_df = combined.drop_duplicates(
+                    subset=["company_name", "email"]
+                )
                 st.success(f"Added {len(new_rows)} leads from manual input.")
 
 if run_scan:
@@ -194,11 +213,20 @@ if run_scan:
         locations = cities or states or ["US"]
         trades = [CSI_DIVISIONS.get(c, c) for c in selected_csi] or ["construction"]
 
-        rows = st.session_state.leads_df.to_dict("records") if not st.session_state.leads_df.empty else []
+        rows = (
+            st.session_state.leads_df.to_dict("records")
+            if not st.session_state.leads_df.empty
+            else []
+        )
         progress = st.progress(0)
         status = st.empty()
 
-        combos = [(loc, trade, page) for loc in locations for trade in trades for page in range(1, pages_per_query + 1)]
+        combos = [
+            (loc, trade, page)
+            for loc in locations
+            for trade in trades
+            for page in range(1, pages_per_query + 1)
+        ]
         total_steps = max(len(combos), 1)
 
         for idx, (loc, trade, page) in enumerate(combos, start=1):
@@ -230,7 +258,13 @@ if run_scan:
                     if full_txt:
                         text = full_txt
                 if text:
-                    sources.append({"title": item.get("title", ""), "link": item.get("link", ""), "text": text})
+                    sources.append(
+                        {
+                            "title": item.get("title", ""),
+                            "link": item.get("link", ""),
+                            "text": text,
+                        }
+                    )
 
             for i in range(0, len(sources), batch_size):
                 batch_sources = sources[i : i + batch_size]
@@ -243,11 +277,15 @@ if run_scan:
                         continue
                     rows.append(lead.model_dump())
 
-            df_partial = pd.DataFrame(rows).drop_duplicates(subset=["company_name", "email"], keep="first")
+            df_partial = pd.DataFrame(rows).drop_duplicates(
+                subset=["company_name", "email"], keep="first"
+            )
             st.session_state.leads_df = df_partial
             progress.progress(min(idx / total_steps, 1.0))
 
-        status.success(f"Scan complete. Total unique leads in CRM: {len(st.session_state.leads_df)}")
+        status.success(
+            f"Scan complete. Total unique leads in CRM: {len(st.session_state.leads_df)}"
+        )
 
 # --- Live CRM Table ---
 if not st.session_state.leads_df.empty:
@@ -270,4 +308,6 @@ if not st.session_state.leads_df.empty:
             st.session_state.leads_df = pd.DataFrame()
             st.rerun()
 else:
-    st.info("Set your filters in the left sidebar and click **Run Live Bid Scan** to populate your CRM.")
+    st.info(
+        "Set your filters in the left sidebar and click **Run Live Bid Scan** to populate your CRM."
+    )
