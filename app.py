@@ -43,12 +43,35 @@ PLATFORM_DOMAINS = {
     "BidNet": "bidnetdirect.com",
     "PlanetBids": "planetbids.com",
     "CIVCAST": "civcastusa.com",
-    "AGC / Chapters": "agc.org",
-    "ABC Chapters": "abc.org",
     "Procore Network": "network.procore.com",
     "PlanHub": "planhub.com",
+    "BuildingConnected": "buildingconnected.com",
+    "ConstructConnect": "constructconnect.com",
+    "Dodge": "construction.com",
+    "VendorLine": "vendorline.com",
+    "Bonfire": "bonfirehub.com",
     "BidX": "bidx.com",
+    "AGC Chapters": "agc.org",
+    "ABC Chapters": "abc.org",
 }
+
+MONTH_OPTIONS = [
+    "Any",
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+]
+
+YEAR_OPTIONS = ["Any", "2025", "2026", "2027"]
 
 BLOCKED_JOB_DOMAINS = (
     "linkedin.com/jobs",
@@ -59,12 +82,16 @@ BLOCKED_JOB_DOMAINS = (
     "monster.com",
 )
 
+EMAIL_REGEX = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+PHONE_REGEX = re.compile(r"(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}")
+
 
 class BidRecord(BaseModel):
     record_type: str = "plan_holder"
     company_name: str
     contact_name: str | None = None
     contact_title: str | None = None
+    person_role: str | None = None
     phone: str | None = None
     email: str | None = None
     website: str | None = None
@@ -82,6 +109,10 @@ class BidRecord(BaseModel):
 
 class ExtractionBatch(BaseModel):
     records: list[BidRecord]
+
+
+class PeopleBatch(BaseModel):
+    people: list[BidRecord]
 
 
 def normalize_phone(phone: str | None) -> str | None:
@@ -111,49 +142,82 @@ def is_job_url(url: str) -> bool:
     return any(bad in low for bad in BLOCKED_JOB_DOMAINS)
 
 
-def fetch_page_text(url: str, max_chars: int = 3000) -> str:
-    if not url or is_job_url(url):
+def extract_domain(url_or_email: str | None) -> str:
+    if not url_or_email:
         return ""
-    headers = {"User-Agent": "Mozilla/5.0 (compatible; JUBidIntelBot/2.0)"}
-    chunks = []
-    for target in (url,):
+    val = url_or_email.strip()
+    if "@" in val and "://" not in val:
+        return val.split("@", 1)[1].lower()
+    if not val.startswith(("http://", "https://")):
+        val = "https://" + val
+    host = (urlparse(val).netloc or "").lower()
+    return host[4:] if host.startswith("www.") else host
+
+
+def serper_search(serper_key: str, query: str, page: int = 1, num: int = 10) -> list[dict]:
+    if not serper_key or not query.strip():
+        return []
+    try:
+        resp = requests.post(
+            "https://google.serper.dev/search",
+            headers={"X-API-KEY": serper_key, "Content-Type": "application/json"},
+            json={"q": query, "num": num, "page": page},
+            timeout=25,
+        )
+        if resp.status_code != 200:
+            st.warning(f"Serper {resp.status_code}: {resp.text[:140]}")
+            return []
+        return resp.json().get("organic", [])
+    except Exception as e:
+        st.warning(f"Search failed: {str(e)[:140]}")
+        return []
+
+
+def crawl_domain_contacts(base_url: str, max_chars: int = 3500) -> dict:
+    result = {"emails": [], "phones": [], "text": ""}
+    if not base_url or is_job_url(base_url):
+        return result
+    if not base_url.startswith(("http://", "https://")):
+        base_url = "https://" + base_url
+    parsed = urlparse(base_url)
+    if not parsed.netloc:
+        return result
+
+    headers = {"User-Agent": "Mozilla/5.0 (compatible; JUBidIntelBot/3.0)"}
+    root = f"{parsed.scheme}://{parsed.netloc}"
+    paths = [parsed.path or "/", "/contact", "/contact-us", "/about", "/team", "/leadership", "/estimating"]
+    seen_paths = set()
+    emails, phones, snippets = [], [], []
+
+    for path in paths:
+        if path in seen_paths:
+            continue
+        seen_paths.add(path)
+        target = base_url if path == (parsed.path or "/") else root + path
         try:
-            r = requests.get(target, headers=headers, timeout=10)
-            if r.status_code == 200:
-                text = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", r.text, flags=re.S | re.I)
-                emails = sorted(set(re.findall(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", text)))
-                phones = sorted(set(re.findall(r"(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}", text)))
-                plain = re.sub(r"<[^>]+>", " ", text)
-                plain = re.sub(r"\s+", " ", plain).strip()[:max_chars]
-                meta_bits = []
-                if emails:
-                    meta_bits.append("Emails found: " + ", ".join(emails[:8]))
-                if phones:
-                    meta_bits.append("Phones found: " + ", ".join(phones[:8]))
-                chunks.append((" | ".join(meta_bits) + "\n" if meta_bits else "") + plain)
-        except Exception:
-            pass
-
-    parsed = urlparse(url)
-    if parsed.scheme in ("http", "https") and parsed.netloc:
-        base = f"{parsed.scheme}://{parsed.netloc}"
-        for path in ("/contact", "/contact-us", "/about"):
-            try:
-                r = requests.get(base + path, headers=headers, timeout=6)
-                if r.status_code == 200:
-                    txt = re.sub(r"<[^>]+>", " ", r.text)
-                    txt = re.sub(r"\s+", " ", txt).strip()
-                    emails = sorted(set(re.findall(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", txt)))
-                    phones = sorted(set(re.findall(r"(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}", txt)))
-                    if emails or phones:
-                        chunks.append(
-                            f"Contact page ({path}) -> Emails: {', '.join(emails[:6])} | Phones: {', '.join(phones[:6])}"
-                        )
-                        break
-            except Exception:
+            r = requests.get(target, headers=headers, timeout=7)
+            if r.status_code != 200:
                 continue
+            html = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", r.text, flags=re.S | re.I)
+            found_emails = [
+                e.lower()
+                for e in EMAIL_REGEX.findall(html)
+                if not e.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".svg", ".css", ".js"))
+            ]
+            found_phones = [normalize_phone(p) for p in PHONE_REGEX.findall(html)]
+            emails.extend([e for e in found_emails if e])
+            phones.extend([p for p in found_phones if p])
+            plain = re.sub(r"<[^>]+>", " ", html)
+            plain = re.sub(r"\s+", " ", plain).strip()
+            if plain:
+                snippets.append(f"[{path}] {plain[:900]}")
+        except Exception:
+            continue
 
-    return "\n".join(chunks)[: max_chars + 1000]
+    result["emails"] = list(dict.fromkeys(emails))[:10]
+    result["phones"] = list(dict.fromkeys(phones))[:10]
+    result["text"] = "\n".join(snippets)[:max_chars]
+    return result
 
 
 def lookup_gmb_contact(serper_key: str, company: str, city: str | None, state: str | None) -> dict:
@@ -165,12 +229,7 @@ def lookup_gmb_contact(serper_key: str, company: str, city: str | None, state: s
 
     for endpoint in ("https://google.serper.dev/maps", "https://google.serper.dev/places"):
         try:
-            resp = requests.post(
-                endpoint,
-                headers=headers,
-                json={"q": query},
-                timeout=15,
-            )
+            resp = requests.post(endpoint, headers=headers, json={"q": query}, timeout=15)
             if resp.status_code != 200:
                 continue
             data = resp.json()
@@ -179,14 +238,17 @@ def lookup_gmb_contact(serper_key: str, company: str, city: str | None, state: s
                 continue
             top = items[0]
             phone = normalize_phone(top.get("phoneNumber") or top.get("phone"))
-            rating = top.get("rating")
             reviews_raw = top.get("ratingCount") or top.get("reviews")
-            reviews = int(re.sub(r"\D", "", str(reviews_raw))) if reviews_raw is not None and re.search(r"\d", str(reviews_raw)) else None
+            reviews = (
+                int(re.sub(r"\D", "", str(reviews_raw)))
+                if reviews_raw is not None and re.search(r"\d", str(reviews_raw))
+                else None
+            )
             return {
                 "gmb_phone": phone,
                 "gmb_website": top.get("website"),
                 "gmb_address": top.get("address"),
-                "gmb_rating": rating,
+                "gmb_rating": top.get("rating"),
                 "gmb_reviews": reviews,
                 "business_scale": classify_scale(reviews),
             }
@@ -195,26 +257,13 @@ def lookup_gmb_contact(serper_key: str, company: str, city: str | None, state: s
     return {}
 
 
-def extract_batch_with_retry(
+def call_gemini_with_retry(
     client: genai.Client,
     model_name: str,
-    sources: list[dict],
-    record_types: list[str],
+    prompt: str,
+    schema,
     retries: int = 4,
-) -> list[BidRecord]:
-    payload = "\n\n---\n\n".join(
-        f"URL: {s.get('link', '')}\nTitle: {s.get('title', '')}\nContent: {s.get('text', '')}"
-        for s in sources
-    )
-    types_str = ", ".join(record_types) if record_types else "plan_holder, awarded, bid_tab"
-    prompt = (
-        f"You are an elite construction bid-intelligence extractor for JU Estimating. "
-        f"Focus on record types: {types_str}. "
-        "Extract EVERY company, subcontractor, plan holder, estimator/project contact, and awarded contractor. "
-        "If multiple people or awarded firms appear on one page, emit separate BidRecord entries. "
-        "Do NOT treat job postings as bid leads unless a real contractor contact/project is present.\n\n"
-        f"{payload}"
-    )
+):
     for attempt in range(retries):
         try:
             res = client.models.generate_content(
@@ -222,12 +271,11 @@ def extract_batch_with_retry(
                 contents=prompt,
                 config={
                     "response_mime_type": "application/json",
-                    "response_schema": ExtractionBatch,
+                    "response_schema": schema,
                     "temperature": 0.1,
                 },
             )
-            batch = ExtractionBatch.model_validate_json(res.text)
-            return batch.records
+            return schema.model_validate_json(res.text)
         except genai_errors.APIError as e:
             msg = str(e)
             code = getattr(e, "code", None)
@@ -238,36 +286,102 @@ def extract_batch_with_retry(
                 time.sleep(min(2 ** (attempt + 1), 16))
                 continue
             st.warning(f"Gemini skipped a batch ({msg[:180]})")
-            return []
+            return None
         except Exception as e:
             st.warning(f"Batch parse skipped: {str(e)[:160]}")
-            return []
-    return []
+            return None
+    return None
 
 
-# --- Sidebar: Search Scope & Filters ---
-st.sidebar.header("1. Search Mode & Platforms")
+def extract_batch_with_retry(
+    client: genai.Client,
+    model_name: str,
+    sources: list[dict],
+    record_types: list[str],
+    date_hint: str,
+) -> list[BidRecord]:
+    payload = "\n\n---\n\n".join(
+        f"URL: {s.get('link', '')}\nTitle: {s.get('title', '')}\nContent: {s.get('text', '')}"
+        for s in sources
+    )
+    types_str = ", ".join(record_types) if record_types else "plan_holder, awarded, bid_tab"
+    prompt = (
+        f"Extract construction bid intelligence for JU Estimating. Focus on record types: {types_str}. "
+        f"Preferred bid window: {date_hint}. "
+        "Return separate BidRecord rows for each company, subcontractor, plan holder, estimator/PM, or awarded firm. "
+        "Ignore job postings unless a real project/bidder record exists.\n\n"
+        f"{payload}"
+    )
+    batch = call_gemini_with_retry(client, model_name, prompt, ExtractionBatch)
+    return batch.records if batch else []
+
+
+def extract_people_from_sources(
+    client: genai.Client,
+    model_name: str,
+    company: str,
+    domain: str,
+    project: str | None,
+    sources: list[dict],
+) -> list[BidRecord]:
+    payload = "\n\n---\n\n".join(
+        f"URL: {s.get('link', '')}\nTitle: {s.get('title', '')}\nContent: {s.get('text', '')}"
+        for s in sources
+    )
+    prompt = (
+        f"Find decision-makers and bid contacts for company '{company}' (domain: '{domain}', project: '{project or ''}'). "
+        "Prioritize Owner, President, CEO, Chief Estimator, Preconstruction Manager, Project Manager, Bid Manager, "
+        "and Plan Holder contacts. Include direct email and phone if present in the text.\n\n"
+        f"{payload}"
+    )
+    batch = call_gemini_with_retry(client, model_name, prompt, PeopleBatch)
+    return batch.people if batch else []
+
+
+def merge_records(existing_df: pd.DataFrame, new_rows: list[dict]) -> pd.DataFrame:
+    if not new_rows:
+        return existing_df
+    df_new = pd.DataFrame(new_rows)
+    for col in [
+        "record_type", "company_name", "contact_name", "contact_title", "person_role",
+        "phone", "email", "website", "city", "state", "zip_code", "csi_division_code",
+        "project_name", "bid_date", "awarded_contractor", "award_amount", "bidding_status",
+        "source_url", "phone_source", "email_source", "gmb_rating", "gmb_reviews", "business_scale",
+    ]:
+        if col not in df_new.columns:
+            df_new[col] = None
+    combined = pd.concat([existing_df, df_new], ignore_index=True) if not existing_df.empty else df_new
+    combined["phone"] = combined["phone"].apply(normalize_phone)
+    combined = combined.drop_duplicates(
+        subset=["company_name", "contact_name", "email", "project_name", "record_type"],
+        keep="first",
+    )
+    return combined.reset_index(drop=True)
+
+
+# --- Sidebar Controls ---
+st.sidebar.header("1. Platforms & Record Types")
 search_mode = st.sidebar.radio(
-    "Discovery Mode",
+    "Search Mode",
     options=["All Public Web", "Specific Platforms", "Custom Domains Only"],
     index=0,
 )
 selected_platforms = st.sidebar.multiselect(
-    "Bid & Directory Platforms",
+    "Bidding Platforms",
     options=list(PLATFORM_DOMAINS.keys()),
-    default=["SAM.gov", "BidNet", "PlanetBids", "CIVCAST"],
+    default=["SAM.gov", "BidNet", "PlanetBids", "CIVCAST", "PlanHub", "Procore Network"],
 )
 custom_domains_raw = st.sidebar.text_input(
     "Custom site: domains (comma-separated)",
-    placeholder="dot.ca.gov, houstonbidding.com",
+    placeholder="txdot.gov, houstonbidding.com",
 )
 record_types = st.sidebar.multiselect(
-    "Target Record Types",
+    "Record Types",
     options=["plan_holder", "awarded", "bid_tab", "subcontractor_roster", "rfp_notice"],
     default=["plan_holder", "awarded", "bid_tab"],
 )
 
-st.sidebar.header("2. CSI & Territory Filters")
+st.sidebar.header("2. CSI, Territory & Bid Dates")
 selected_csi = st.sidebar.multiselect(
     "CSI Divisions",
     options=list(CSI_DIVISIONS.keys()),
@@ -275,19 +389,23 @@ selected_csi = st.sidebar.multiselect(
     default=["26", "27", "09-PAINT"],
 )
 states_input = st.sidebar.text_input("States", "TX, CA, FL, GA, NY")
-cities_input = st.sidebar.text_input("Cities", "Houston, Atlanta, Austin, Dallas")
+cities_input = st.sidebar.text_input("Cities", "Houston, Atlanta, Dallas")
 zips_input = st.sidebar.text_input("ZIP Codes (optional)", "")
 
-st.sidebar.header("3. Scraper & GMB Enrichment")
-target_records = st.sidebar.number_input("Target Records (0 = no cap)", min_value=0, max_value=10000, value=200, step=50)
+d1, d2 = st.sidebar.columns(2)
+bid_month = d1.selectbox("Bid Month", MONTH_OPTIONS, index=0)
+bid_year = d2.selectbox("Bid Year", YEAR_OPTIONS, index=0)
+
+st.sidebar.header("3. Scraper & Enrichment Limits")
+target_records = st.sidebar.number_input("Target Records (0 = no cap)", 0, 10000, 200, step=50)
 pages_per_query = st.sidebar.slider("Pages per Query", 1, 5, 2)
 batch_size = st.sidebar.slider("Sources per Gemini Batch", 2, 10, 5)
-fetch_full_pages = st.sidebar.checkbox("Crawl full pages + /contact emails", value=True)
-enable_gmb_fallback = st.sidebar.checkbox("GMB / Maps fallback for missing phones", value=True)
-max_gmb_lookups = st.sidebar.slider("Max GMB lookups per scan", 0, 200, 40, step=10)
+fetch_full_pages = st.sidebar.checkbox("Crawl pages + /contact & /team", value=True)
+auto_gmb_on_scan = st.sidebar.checkbox("Auto GMB fallback for missing phones", value=True)
+max_enrichment_calls = st.sidebar.slider("Max Enrichment Lookups / Action", 5, 300, 60, step=10)
 model_name = st.sidebar.selectbox(
     "Gemini Model",
-    options=["gemini-2.5-flash-lite", "gemini-3.5-flash-lite", "gemini-3.8-flash"],
+    options=["gemini-3.5-flash-lite", "gemini-helium", "gemini-3.8-flash", "gemini-2.5-flash-lite"],
     index=0,
 )
 
@@ -296,7 +414,7 @@ run_scan = st.sidebar.button("🚀 Run Advanced Bid Scan", type="primary", use_c
 if "leads_df" not in st.session_state:
     st.session_state.leads_df = pd.DataFrame()
 
-# --- Manual / Portal Export Ingestion ---
+# --- Direct Paste / Upload ---
 with st.expander("📋 Direct Paste / Upload Plan Holders, Bid Tabs, or CSV Exports"):
     pasted_text = st.text_area("Paste bidder rosters, award sheets, or emails", height=110)
     uploaded_file = st.file_uploader("Upload .txt / .csv / .html export", type=["txt", "csv", "html"])
@@ -311,16 +429,13 @@ with st.expander("📋 Direct Paste / Upload Plan Holders, Bid Tabs, or CSV Expo
                 chunks.append({"title": uploaded_file.name, "link": "upload://file", "text": raw[i : i + 8000]})
         if gemini_key and chunks:
             client = genai.Client(api_key=gemini_key)
-            extracted = extract_batch_with_retry(client, model_name, chunks, record_types)
+            date_hint = f"{bid_month} {bid_year}".strip()
+            extracted = extract_batch_with_retry(client, model_name, chunks, record_types, date_hint)
             new_rows = [r.model_dump() for r in extracted]
-            if new_rows:
-                df_new = pd.DataFrame(new_rows)
-                df_new["phone"] = df_new["phone"].apply(normalize_phone)
-                combined = pd.concat([st.session_state.leads_df, df_new], ignore_index=True)
-                st.session_state.leads_df = combined.drop_duplicates(subset=["company_name", "email", "project_name"])
-                st.success(f"Added {len(new_rows)} records.")
+            st.session_state.leads_df = merge_records(st.session_state.leads_df, new_rows)
+            st.success(f"Added {len(new_rows)} records.")
 
-# --- Run Scan ---
+# --- Main Scan ---
 if run_scan:
     serper_key = st.secrets.get("SERPER_API_KEY", "")
     gemini_key = st.secrets.get("GEMINI_API_KEY", "")
@@ -338,10 +453,21 @@ if run_scan:
         if search_mode == "Specific Platforms":
             domains = [PLATFORM_DOMAINS[p] for p in selected_platforms if p in PLATFORM_DOMAINS]
         elif search_mode == "Custom Domains Only":
-            domains = [d.strip().replace("https://", "").replace("http://", "").strip("/") for d in custom_domains_raw.split(",") if d.strip()]
+            domains = [
+                d.strip().replace("https://", "").replace("http://", "").strip("/")
+                for d in custom_domains_raw.split(",")
+                if d.strip()
+            ]
 
         site_clauses = domains or [None]
         type_terms = " OR ".join(f'"{t.replace("_", " ")}"' for t in record_types) or '"plan holders" OR "awarded"'
+        date_parts = []
+        if bid_month != "Any":
+            date_parts.append(f'"{bid_month}"')
+        if bid_year != "Any":
+            date_parts.append(f'"{bid_year}"')
+        date_query = " ".join(date_parts)
+        date_hint = f"{bid_month} {bid_year}"
 
         rows = st.session_state.leads_df.to_dict("records") if not st.session_state.leads_df.empty else []
         progress = st.progress(0)
@@ -361,55 +487,49 @@ if run_scan:
             if target_records > 0 and len(rows) >= target_records:
                 break
             status.info(f"Scanning {loc} • {trade} • {dom or 'Web'} (p.{page}) — {len(rows)} records")
-
             site_prefix = f"site:{dom} " if dom else ""
-            query = f'{site_prefix}("{trade}") ({type_terms}) "{loc}" -jobs -careers'
-
-            try:
-                resp = requests.post(
-                    "https://google.serper.dev/search",
-                    headers={"X-API-KEY": serper_key, "Content-Type": "application/json"},
-                    json={"q": query, "num": 10, "page": page},
-                    timeout=25,
-                )
-            except Exception as e:
-                st.warning(f"Search failed: {str(e)[:140]}")
-                continue
-
-            if resp.status_code != 200:
-                st.warning(f"Serper {resp.status_code}: {resp.text[:140]}")
-                continue
+            query = f'{site_prefix}("{trade}") ({type_terms}) "{loc}" {date_query} -jobs -careers'.strip()
 
             organic = [
-                item for item in resp.json().get("organic", [])
+                item for item in serper_search(serper_key, query, page=page, num=10)
                 if not is_job_url(item.get("link", ""))
             ]
             sources = []
             for item in organic:
                 text = item.get("snippet", "")
                 if fetch_full_pages and item.get("link"):
-                    full_txt = fetch_page_text(item["link"])
-                    if full_txt:
-                        text = f"{text}\n{full_txt}"
+                    crawled = crawl_domain_contacts(item["link"])
+                    extra = []
+                    if crawled["emails"]:
+                        extra.append("Emails: " + ", ".join(crawled["emails"]))
+                    if crawled["phones"]:
+                        extra.append("Phones: " + ", ".join(crawled["phones"]))
+                    if crawled["text"]:
+                        extra.append(crawled["text"])
+                    if extra:
+                        text = f"{text}\n" + "\n".join(extra)
                 if text:
                     sources.append({"title": item.get("title", ""), "link": item.get("link", ""), "text": text})
 
             for i in range(0, len(sources), batch_size):
                 batch = sources[i : i + batch_size]
-                extracted = extract_batch_with_retry(client, model_name, batch, record_types)
+                extracted = extract_batch_with_retry(client, model_name, batch, record_types, date_hint)
                 for rec in extracted:
                     d = rec.model_dump()
                     d["phone"] = normalize_phone(d.get("phone"))
+                    d["phone_source"] = "page/snippet" if d.get("phone") else None
+                    d["email_source"] = "page/snippet" if d.get("email") else None
                     if not d.get("source_url") and batch:
                         d["source_url"] = batch[0]["link"]
                     if zips and (d.get("zip_code") or "").strip() not in zips:
                         continue
 
-                    if enable_gmb_fallback and not d.get("phone") and gmb_used < max_gmb_lookups:
+                    if auto_gmb_on_scan and not d.get("phone") and gmb_used < max_enrichment_calls:
                         gmb = lookup_gmb_contact(serper_key, d.get("company_name", ""), d.get("city") or loc, d.get("state"))
                         gmb_used += 1
                         if gmb.get("gmb_phone"):
                             d["phone"] = gmb["gmb_phone"]
+                            d["phone_source"] = "gmb"
                         if not d.get("website") and gmb.get("gmb_website"):
                             d["website"] = gmb["gmb_website"]
                         d["gmb_rating"] = gmb.get("gmb_rating")
@@ -422,65 +542,148 @@ if run_scan:
 
                     rows.append(d)
 
-            df_part = pd.DataFrame(rows).drop_duplicates(
-                subset=["company_name", "email", "project_name", "record_type"], keep="first"
-            )
-            st.session_state.leads_df = df_part
+            st.session_state.leads_df = merge_records(pd.DataFrame(), rows)
             progress.progress(min(idx / total, 1.0))
 
-        status.success(f"Done. Unique records: {len(st.session_state.leads_df)} | GMB lookups: {gmb_used}")
+        status.success(f"Scan complete. Unique records: {len(st.session_state.leads_df)} | GMB lookups: {gmb_used}")
 
-# --- CRM Workspace & Filters ---
+# --- CRM Sheet & Post-Scan Enrichment Actions ---
 if not st.session_state.leads_df.empty:
-    f1, f2, f3, f4 = st.columns(4)
+    f1, f2, f3, f4, f5 = st.columns(5)
     only_missing_phone = f1.checkbox("Missing Phone Only")
-    only_with_email = f2.checkbox("Has Email Only")
-    scale_filter = f3.selectbox("Scale Filter", ["All", "Small", "Normal", "Large", "Unknown"])
-    type_filter = f4.text_input("Filter Record Type / Keyword", "")
+    only_missing_email = f2.checkbox("Missing Email Only")
+    scale_filter = f3.selectbox("Scale", ["All", "Small", "Normal", "Large", "Unknown"])
+    date_filter = f4.text_input("Bid Date Filter", placeholder="e.g. 2026 or Dec")
+    kw_filter = f5.text_input("Keyword / Role", placeholder="owner, estimator, 26")
 
     view_df = st.session_state.leads_df.copy()
-    if only_missing_phone and "phone" in view_df.columns:
+    if only_missing_phone:
         view_df = view_df[view_df["phone"].isna() | (view_df["phone"].astype(str).str.strip() == "")]
-    if only_with_email and "email" in view_df.columns:
-        view_df = view_df[view_df["email"].notna() & (view_df["email"].astype(str).str.strip() != "")]
-    if scale_filter != "All" and "business_scale" in view_df.columns:
+    if only_missing_email:
+        view_df = view_df[view_df["email"].isna() | (view_df["email"].astype(str).str.strip() == "")]
+    if scale_filter != "All":
         view_df = view_df[view_df["business_scale"] == scale_filter]
-    if type_filter.strip():
-        mask = view_df.apply(lambda r: type_filter.lower() in " ".join(r.astype(str)).lower(), axis=1)
+    if date_filter.strip():
+        view_df = view_df[view_df["bid_date"].fillna("").str.contains(date_filter.strip(), case=False, na=False)]
+    if kw_filter.strip():
+        mask = view_df.apply(lambda r: kw_filter.lower() in " ".join(r.astype(str)).lower(), axis=1)
         view_df = view_df[mask]
 
     edited_df = st.data_editor(view_df, use_container_width=True, num_rows="dynamic")
 
-    c1, c2, c3 = st.columns(3)
-    with c1:
-        st.download_button(
-            "📥 Download Filtered CSV",
-            data=edited_df.to_csv(index=False).encode("utf-8"),
-            file_name="ju_bid_leads.csv",
-            mime="text/csv",
-        )
-    with c2:
-        if enable_gmb_fallback and st.button("📞 Enrich Remaining Missing Phones (GMB)"):
+    st.subheader("⚡ Post-Scan Enrichment Actions (Uses Your Existing Leads)")
+    a1, a2, a3, a4 = st.columns(4)
+
+    with a1:
+        if st.button("📞 Lookup GMB Missing Phones", use_container_width=True):
             serper_key = st.secrets.get("SERPER_API_KEY", "")
             df_all = st.session_state.leads_df.copy()
-            enriched = 0
+            used = 0
             for idx, row in df_all.iterrows():
-                if enriched >= max_gmb_lookups:
+                if used >= max_enrichment_calls:
                     break
                 if not str(row.get("phone") or "").strip():
                     gmb = lookup_gmb_contact(serper_key, str(row.get("company_name") or ""), row.get("city"), row.get("state"))
-                    enriched += 1
+                    used += 1
                     if gmb.get("gmb_phone"):
                         df_all.at[idx, "phone"] = gmb["gmb_phone"]
-                    if gmb.get("business_scale"):
-                        df_all.at[idx, "business_scale"] = gmb["business_scale"]
+                        df_all.at[idx, "phone_source"] = "gmb"
+                    if not str(row.get("website") or "").strip() and gmb.get("gmb_website"):
+                        df_all.at[idx, "website"] = gmb["gmb_website"]
                     df_all.at[idx, "gmb_rating"] = gmb.get("gmb_rating")
                     df_all.at[idx, "gmb_reviews"] = gmb.get("gmb_reviews")
+                    df_all.at[idx, "business_scale"] = gmb.get("business_scale", "Unknown")
             st.session_state.leads_df = df_all
+            st.success(f"GMB enrichment finished ({used} lookups).")
             st.rerun()
-    with c3:
-        if st.button("🧹 Clear CRM"):
-            st.session_state.leads_df = pd.DataFrame()
+
+    with a2:
+        if st.button("✉️ Find Missing Emails (All Leads)", use_container_width=True):
+            serper_key = st.secrets.get("SERPER_API_KEY", "")
+            df_all = st.session_state.leads_df.copy()
+            used = 0
+            found = 0
+            for idx, row in df_all.iterrows():
+                if used >= max_enrichment_calls:
+                    break
+                if str(row.get("email") or "").strip():
+                    continue
+                company = str(row.get("company_name") or "").strip()
+                if not company:
+                    continue
+                used += 1
+                domain = extract_domain(row.get("website")) or extract_domain(row.get("source_url"))
+                emails = []
+                if domain and not any(d in domain for d in PLATFORM_DOMAINS.values()):
+                    crawled = crawl_domain_contacts(f"https://{domain}")
+                    emails.extend(crawled["emails"])
+                if not emails:
+                    person = str(row.get("contact_name") or "").strip()
+                    q = f'"{company}" {f\'"{person}"\' if person else ""} ("@gmail.com" OR "@{domain}" OR "email" OR "mailto")' if domain else f'"{company}" ("email" OR "@")'
+                    for item in serper_search(serper_key, q, page=1, num=5):
+                        blob = f"{item.get('title', '')} {item.get('snippet', '')}"
+                        emails.extend([e.lower() for e in EMAIL_REGEX.findall(blob)])
+                if emails:
+                    df_all.at[idx, "email"] = emails[0]
+                    df_all.at[idx, "email_source"] = "domain/serper"
+                    found += 1
+            st.session_state.leads_df = df_all
+            st.success(f"Email finder added {found} emails ({used} leads checked).")
             st.rerun()
+
+    with a3:
+        if st.button("👥 Pull Owners, PMs & Plan Holders", use_container_width=True):
+            serper_key = st.secrets.get("SERPER_API_KEY", "")
+            gemini_key = st.secrets.get("GEMINI_API_KEY", "")
+            df_all = st.session_state.leads_df.copy()
+            companies = (
+                df_all[["company_name", "city", "state", "website", "source_url", "project_name", "csi_division_code"]]
+                .dropna(subset=["company_name"])
+                .drop_duplicates(subset=["company_name"])
+                .head(min(max_enrichment_calls, 25))
+            )
+            client = genai.Client(api_key=gemini_key)
+            added_people = []
+            for _, r in companies.iterrows():
+                comp = str(r["company_name"]).strip()
+                dom = extract_domain(r.get("website")) or extract_domain(r.get("source_url"))
+                q = f'"{comp}" (owner OR president OR CEO OR estimator OR "project manager" OR "bid manager")'
+                results = serper_search(serper_key, q, page=1, num=5)
+                sources = [{"title": x.get("title", ""), "link": x.get("link", ""), "text": x.get("snippet", "")} for x in results]
+                if dom and not any(d in dom for d in PLATFORM_DOMAINS.values()):
+                    crawled = crawl_domain_contacts(f"https://{dom}")
+                    if crawled["text"]:
+                        sources.append({"title": f"{comp} team/contact", "link": f"https://{dom}", "text": crawled["text"]})
+                if not sources:
+                    continue
+                people = extract_people_from_sources(client, model_name, comp, dom, r.get("project_name"), sources)
+                for p in people:
+                    pd_row = p.model_dump()
+                    pd_row["company_name"] = pd_row.get("company_name") or comp
+                    pd_row["city"] = pd_row.get("city") or r.get("city")
+                    pd_row["state"] = pd_row.get("state") or r.get("state")
+                    pd_row["csi_division_code"] = pd_row.get("csi_division_code") or r.get("csi_division_code")
+                    pd_row["project_name"] = pd_row.get("project_name") or r.get("project_name")
+                    pd_row["record_type"] = pd_row.get("record_type") or "decision_maker"
+                    pd_row["phone"] = normalize_phone(pd_row.get("phone"))
+                    pd_row["phone_source"] = "people_finder" if pd_row.get("phone") else None
+                    pd_row["email_source"] = "people_finder" if pd_row.get("email") else None
+                    added_people.append(pd_row)
+            st.session_state.leads_df = merge_records(st.session_state.leads_df, added_people)
+            st.success(f"People finder added {len(added_people)} contact rows.")
+            st.rerun()
+
+    with a4:
+        st.download_button(
+            "📥 Download Filtered CSV",
+            data=edited_df.to_csv(index=False).encode("utf-8"),
+            file_name="ju_bid_leads_enriched.csv",
+            mime="text/csv",
+            use_container_width=True,
+        )
+
+    if st.button("🧹 Clear CRM"):
+        st.session_state.leads_df = pd.DataFrame()
+        st.rerun()
 else:
-    st.info("Configure your platforms, CSI divisions, and GMB fallback in the sidebar, then click **Run Advanced Bid Scan**.")
+    st.info("Set your platforms, CSI divisions, and bid month/year in the sidebar, then click **Run Advanced Bid Scan**.")
