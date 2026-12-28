@@ -144,11 +144,15 @@ pages_per_query = st.sidebar.slider("Pages per Query", min_value=1, max_value=5,
 batch_size = st.sidebar.slider("Snippets per Gemini Batch", min_value=2, max_value=10, value=6)
 fetch_full_pages = st.sidebar.checkbox("Fetch full page text (slower, richer)", value=False)
 model_name = st.sidebar.selectbox(
+model_name = st.sidebar.selectbox(
     "Gemini Model",
-    options=["gemini-2.5-flash", "gemini-2.5-flash-lite"],
+    options=[
+        "gemini-3.5-flash-lite",
+        "gemini-3.6-flash",
+        "gemini-3.8-flash",
+    ],
     index=0,
 )
-
 run_scan = st.sidebar.button("🚀 Run Live Bid Scan", type="primary", use_container_width=True)
 
 if "leads_df" not in st.session_state:
