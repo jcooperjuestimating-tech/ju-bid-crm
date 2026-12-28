@@ -619,7 +619,12 @@ if not st.session_state.leads_df.empty:
                     emails.extend(crawled["emails"])
                 if not emails:
                     person = str(row.get("contact_name") or "").strip()
-                    q = f'"{company}" {f\'"{person}"\' if person else ""} ("@gmail.com" OR "@{domain}" OR "email" OR "mailto")' if domain else f'"{company}" ("email" OR "@")'
+                    person_clause = f'"{person}" ' if person else ""
+q = (
+    f'"{company}" {person_clause}("@gmail.com" OR "@{domain}" OR "email" OR "mailto")'
+    if domain
+    else f'"{company}" ("email" OR "@")'
+)
                     for item in serper_search(serper_key, q, page=1, num=5):
                         blob = f"{item.get('title', '')} {item.get('snippet', '')}"
                         emails.extend([e.lower() for e in EMAIL_REGEX.findall(blob)])
